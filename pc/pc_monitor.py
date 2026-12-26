@@ -1,5 +1,5 @@
 """
-pc_monitor.py - ส่งสถานะเครื่องและการทำงานของ Claude ไปที่จอ ClaudeBuddy (ESP32-C3)
+pc_monitor.py - ส่งสถานะเครื่องและการทำงานของ Claude ไปที่จอ ClaudeBuddy (ESP32-C3 หรือ ESP32-S3)
 
 อ่านข้อมูลจาก:
   - CPU / RAM ด้วย psutil
@@ -442,7 +442,8 @@ def merge_state(a, b):
     return b if PRIORITY[b[0]] > PRIORITY[a[0]] else a
 
 
-DEFAULT_CONFIG = {"city": "Bangkok", "lat": 13.7563, "lon": 100.5018, "port": "", "sleep_after_min": 5}
+DEFAULT_CONFIG = {"city": "Bangkok", "lat": 13.7563, "lon": 100.5018, "port": "", "serial": "",
+                  "sleep_after_min": 5}
 FROZEN = getattr(sys, "frozen", False)
 NO_WINDOW = 0x08000000
 
@@ -481,9 +482,38 @@ def load_config():
     return cfg
 
 
+# ทิศทางจอ (เฉพาะบอร์ด ESP32-S3-LCD-1.47) ตัวเลขตรงกับคำสั่ง O|n ของเฟิร์มแวร์
+ROTATIONS = [(0, "แนวตั้ง"), (1, "แนวนอน แบบที่ 1"), (3, "แนวนอน แบบที่ 2 (กลับหัว)"), (2, "แนวตั้ง กลับหัว")]
+ROTATION = {"want": None, "until": 0.0}      # want = None: ใช้ค่าที่บอร์ดจำไว้
+
+
+def parse_rotation(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 3 else None
+
+
+def save_rotation(n):
+    """จำทิศทางจอไว้ใน claudebuddy.json โดยไม่แตะค่าอื่น"""
+    ROTATION["want"] = n
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["rotation"] = n
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, CONFIG_PATH)
+    except (OSError, ValueError) as e:
+        print(f"rotation not saved: {e}", flush=True)
+
+
+BOARD_SERIAL = ""      # หมายเลขบอร์ดที่ตัวติดตั้งแฟลชไว้ (claudebuddy.json: serial) ว่าง = บอร์ด ESP32 ตัวแรกที่เจอ
+
+
 def find_port():
     for p in list_ports.comports():
-        if p.vid == ESPRESSIF_VID:
+        if p.vid != ESPRESSIF_VID:
+            continue
+        if not BOARD_SERIAL or (p.serial_number or "").upper() == BOARD_SERIAL:
             return p.device
     return None
 
@@ -551,15 +581,21 @@ def monitor_loop(args, stop):
                     try:
                         ser = serial.Serial(port, 115200, timeout=0, write_timeout=1)
                         STATUS["port"] = port
+                        ROTATION["until"] = now + 5      # ส่งซ้ำช่วงแรก เผื่อบอร์ดกำลังบูต
                         print(f"connected {port}", flush=True)
                     except serial.SerialException as e:
                         print(f"open {port} failed: {e}", flush=True)
                         ser = None
             if ser is not None:
                 try:
+                    if ROTATION["want"] is not None and now < ROTATION["until"]:
+                        line += f"O|{ROTATION['want']}\n"
                     ser.write(line.encode("ascii", "replace"))
                     incoming = ser.read(ser.in_waiting or 0)
                     for ln in incoming.decode("ascii", "replace").splitlines():
+                        if ln.startswith("EV rot ") and ln[7:].strip() in ("0", "1", "2", "3"):
+                            ROTATION["until"] = 0.0      # หมุนด้วยปุ่มบนบอร์ด: จำค่าใหม่ไว้
+                            save_rotation(int(ln[7:]))
                         if ln.startswith("EV "):
                             print(f"{time.strftime('%H:%M:%S')} touch: {ln[3:]}", flush=True)
                 except (serial.SerialException, OSError) as e:
@@ -678,9 +714,17 @@ def run_tray(args):
         stop.set()
         icon.stop()
 
+    def rotation_item(n, name):
+        def pick(icon, item):
+            save_rotation(n)
+            ROTATION["until"] = time.time() + 3
+        return pystray.MenuItem(name, pick, radio=True, checked=lambda item: ROTATION["want"] == n)
+
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: status_line(), None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("การวางจอ", pystray.Menu(*[rotation_item(n, name) for n, name in ROTATIONS]),
+                         visible=args.board != "c3-round128"),
         pystray.MenuItem("แก้การตั้งค่า (claudebuddy.json)", on_settings),
         pystray.MenuItem("รีสตาร์ท (ใช้ค่าที่แก้ใหม่)", on_restart),
         pystray.MenuItem("เปิดอัตโนมัติเมื่อเข้า Windows", on_autostart,
@@ -725,6 +769,8 @@ def main():
     ap.add_argument("--lat", type=float, default=cfg["lat"])
     ap.add_argument("--lon", type=float, default=cfg["lon"])
     args = ap.parse_args()
+    args.board = cfg.get("board")
+    ROTATION["want"] = parse_rotation(cfg.get("rotation"))
     tray = not (args.console or args.dry_run)
 
     if tray:
@@ -737,7 +783,8 @@ def main():
 
     if not args.port and cfg.get("port"):
         args.port = cfg["port"]
-    global SLEEP_AFTER_SEC
+    global SLEEP_AFTER_SEC, BOARD_SERIAL
+    BOARD_SERIAL = str(cfg.get("serial") or "").strip().upper()
     try:
         SLEEP_AFTER_SEC = max(1.0, float(cfg.get("sleep_after_min", 5))) * 60
     except (TypeError, ValueError):

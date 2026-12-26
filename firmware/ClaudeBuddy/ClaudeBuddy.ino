@@ -1,4 +1,6 @@
-// ClaudeBuddy - จอกลม 1.28" (GC9A01 + ทัช CST816D) บน ESP32-C3
+// ClaudeBuddy - ใช้ได้ 2 บอร์ด (เลือกเองตามชิปที่คอมไพล์ ดู board.h)
+//   ESP32-C3 จอกลม 1.28" 240x240 (GC9A01 + ทัช CST816D)
+//   ESP32-S3-LCD-1.47 จอเหลี่ยม 172x320 (ST7789) ไม่มีทัช ใช้ปุ่ม BOOT
 // แสดงสถานะการทำงานของ Claude + สถานะเครื่อง + สภาพอากาศ พร้อมน้องมาสคอตที่เล่นด้วยได้
 // รับข้อมูลจาก pc_monitor.py / ClaudeBuddy.exe ผ่าน USB Serial (115200)
 //
@@ -17,29 +19,32 @@
 //   หน้า PLAY: ปุ่มคุกกี้ = ให้ขนม, ปุ่มบอล = เล่นบอล (แตะลูกบอลเพื่อเตะ)
 //   ไม่ได้เล่นด้วยนาน ค่าความรักจะลดลง และน้องจะเหงา
 // อื่นๆ: ปัดซ้าย/ขวา = เปลี่ยนหน้า, กดค้างที่ว่าง = ปรับความสว่าง
+//
+// บอร์ดที่ไม่มีทัช ใช้ปุ่ม BOOT:
+//   กด 1 ครั้ง = หน้าถัดไป, กดค้าง = ปรับความสว่าง
+//   กด 2 ครั้ง = เล่นกับน้อง (หน้า CLAUDE = เปิด/ปิดกราฟ, หน้า PLAY = สลับขนม/บอล)
+//   กด 3 ครั้ง = กอด, กด 4 ครั้ง = หมุนจอ 90 องศา, กดรัวๆ 5 ครั้งขึ้นไป = มึนหัว
 
 #include <Arduino_GFX_Library.h>
-#include <Wire.h>
 #include <Preferences.h>
 #include "pose.h"
-
-#define TFT_SCLK 6
-#define TFT_MOSI 7
-#define TFT_CS   10
-#define TFT_DC   2
-#define TFT_RST  -1
-#define TFT_BL   3
-
-#define TP_SDA   4
-#define TP_SCL   5
-#define TP_INT   0
-#define TP_RST   1
-#define TP_ADDR  0x15
+#include "board.h"
+#if HAS_TOUCH
+#include <Wire.h>
+#endif
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, GFX_NOT_DEFINED);
+#if CONFIG_IDF_TARGET_ESP32S3
+Arduino_GFX *panel = new Arduino_ST7789(bus, TFT_RST, 0, true, 172, 320, 34, 0, 34, 0);
+#else
 Arduino_GFX *panel = new Arduino_GC9A01(bus, TFT_RST, 0, true);
-Arduino_Canvas *gfx = new Arduino_Canvas(240, 240, panel);   // วาดลงบัฟเฟอร์ก่อน แล้วค่อยส่งทั้งเฟรม (ไม่กระพริบ)
+#endif
+Arduino_Canvas *gfx = new Arduino_Canvas(SCR_W, SCR_H, panel);   // วาดลงบัฟเฟอร์ก่อน แล้วค่อยส่งทั้งเฟรม (ไม่กระพริบ)
 Preferences prefs;
+#if CONFIG_IDF_TARGET_ESP32S3
+int rotation = 0;                  // 0/2 = แนวตั้ง, 1/3 = แนวนอน (เก็บใน flash)
+int textCX = CX, textW = SCR_W;    // คอลัมน์ที่ textCenter() ใช้
+#endif
 
 // ---------- สี (RGB565) ----------
 #define C_BG      0x18C3  // #1A1A1A
@@ -62,8 +67,6 @@ Preferences prefs;
 #define C_TONGUE  0xE18A
 #define C_COOKIE  0xCCA9
 #define C_CHIP    0x59C2
-
-const int CX = 120, CY = 120;
 
 // ---------- ข้อมูลจาก PC ----------
 State state = ST_OFFLINE;
@@ -96,7 +99,6 @@ bool histValid = false;
 bool claudeGraph = false;        // หน้า CLAUDE กำลังแสดงกราฟอยู่
 int histSel = 6;                 // แท่งที่เลือก (6 = วันนี้)
 unsigned long graphOpenT = 0;
-const int GRAPH_X0 = 42, GRAPH_STEP = 23, GRAPH_BW = 16, GRAPH_BASE = 160, GRAPH_H = 84;
 
 bool shotPending = false;        // ส่งภาพหน้าจอทาง Serial หลังวาดเฟรมถัดไป
 
@@ -118,10 +120,7 @@ unsigned long toastUntil = 0;
 
 // ---------- น้องมาสคอต ----------
 const int S = 8;                 // ขนาดช่อง (px)
-const int MX = CX - 8 * S;       // มุมซ้ายบนของกริด
-const int MY = 72;               // หน้าหลัก
-const int PLAY_Y = 84;           // หน้า PLAY
-const int GROUND = 165;          // พื้นหน้า PLAY
+#define MX (page == PAGE_PLAY ? PLAY_MX : MAIN_MX)   // มุมซ้ายบนของกริด
 
 Act act = ACT_NONE;
 unsigned long actStart = 0, actEnd = 0;
@@ -147,7 +146,7 @@ int feedI = 0;
 bool ballActive = false;
 float bx = 0, by = 0, bvx = 0, bvy = 0, bAng = 0;
 unsigned long ballUntil = 0, lastKick = 0;
-const int BR = 8;
+const int BALL_RAD = 8;
 
 // ---------- ทัช ----------
 struct {
@@ -205,6 +204,17 @@ void handleLine(char *line) {
   if (!strcmp(f[0], "ACT"))  { if (n >= 2) startAct((Act)atoi(f[1]), n >= 3 ? atol(f[2]) : 2000); return; }
   if (!strcmp(f[0], "BALL")) { if (!ballActive) toggleBall(); return; }
   if (!strcmp(f[0], "SHOT")) { shotPending = true; return; }
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (!strcmp(f[0], "O")) {                          // ทิศทางจอ
+    if (n >= 2) setRotation(atoi(f[1]) & 3);
+    else Serial.printf("ROT %d\n", rotation);
+    return;
+  }
+#endif
+#if !HAS_TOUCH
+  if (!strcmp(f[0], "ID"))   { Serial.println("ID " BOARD_ID); return; }
+  if (!strcmp(f[0], "BTN"))  { if (n >= 2) onClicks(atoi(f[1])); return; }   // จำลองการกดปุ่ม
+#endif
   if (!strcmp(f[0], "D")) {
     if (n >= 4) { dMonth = atoi(f[2]); dDay = atoi(f[3]); }
     return;
@@ -339,7 +349,7 @@ void feedCookie() {
     return;
   }
   cookieActive = true;
-  cky = 36;
+  cky = COOKIE_Y0;
   Serial.println("EV cookie");
 }
 
@@ -348,14 +358,15 @@ void toggleBall() {
   ballActive = true;
   // ปล่อยจากพื้นด้านซ้ายหรือขวา เด้งโค้งขึ้นข้ามหัวน้อง
   bool fromLeft = random(2) == 0;
-  bx = fromLeft ? 40 : 200;
-  by = GROUND - BR;
+  bx = fromLeft ? BALL_L : BALL_R;
+  by = GROUND - BALL_RAD;
   bvx = (fromLeft ? 1 : -1) * random(18, 32) / 10.0;
   bvy = -random(90, 112) / 10.0;
   ballUntil = millis() + 30000;
   Serial.println("EV ball");
 }
 
+#if HAS_TOUCH
 void onTap(int x, int y, bool onM) {
   if (onM) { tapMascot(); return; }
   if (page == PAGE_WX) { tapMascot(); return; }
@@ -382,10 +393,12 @@ void onTap(int x, int y, bool onM) {
       if (millis() - lastTapAff > 3000) { addAff(1); lastTapAff = millis(); }
       return;
     }
-    if ((x - 88) * (x - 88) + (y - 194) * (y - 194) < 22 * 22) { feedCookie(); return; }
-    if ((x - 152) * (x - 152) + (y - 194) * (y - 194) < 22 * 22) { toggleBall(); return; }
+    if ((x - COOKIE_X) * (x - COOKIE_X) + (y - BTN_Y) * (y - BTN_Y) < 22 * 22) { feedCookie(); return; }
+    if ((x - BALLBTN_X) * (x - BALLBTN_X) + (y - BTN_Y) * (y - BTN_Y) < 22 * 22) { toggleBall(); return; }
   }
 }
+
+#endif
 
 void onSwipe(int dir) {          // -1 = ปัดไปซ้าย (หน้าถัดไป), +1 = ปัดไปขวา (หน้าก่อน)
   page = (page - dir + NUM_PAGES) % NUM_PAGES;
@@ -400,6 +413,7 @@ void onLongPress() {
   Serial.printf("EV long brightness=%d\n", BRIGHT[brightIdx]);
 }
 
+#if HAS_TOUCH
 // ---------- ทัช CST816D ----------
 bool tpRead(uint8_t reg, uint8_t *buf, uint8_t len) {
   Wire.beginTransmission(TP_ADDR);
@@ -514,6 +528,54 @@ void pollTouch() {
   }
 }
 
+#else
+// ---------- ปุ่ม BOOT (บอร์ดที่ไม่มีทัช) ----------
+void onClicks(int n) {
+  static bool ballNext = false;
+  lastTouch = millis();
+  if (n == 1) { onSwipe(-1); return; }
+  if (n >= 5) { startAct(ACT_DIZZY, 2500); Serial.println("EV dizzy"); return; }
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (n == 4) { setRotation((rotation + 1) & 3); Serial.printf("EV rot %d\n", rotation); return; }
+#endif
+  if (n >= 3) { startAct(ACT_HUGBURST, 1600); addAff(2); Serial.println("EV hug"); return; }
+  if (page == PAGE_CLAUDE) {
+    claudeGraph = !claudeGraph;
+    graphOpenT = millis();
+  } else if (page == PAGE_PLAY) {
+    if (ballNext) toggleBall(); else feedCookie();
+    ballNext = !ballNext;
+  } else {
+    tapMascot();
+  }
+}
+
+void pollButton() {
+  static bool raw = false, down = false, longFired = false;
+  static unsigned long tEdge = 0, tDown = 0, tUp = 0;
+  static int clicks = 0;
+  unsigned long now = millis();
+  bool r = digitalRead(BTN_PIN) == LOW;
+  if (r != raw) { raw = r; tEdge = now; }
+  if (raw != down && now - tEdge >= 20) {           // กันปุ่มเด้ง
+    down = raw;
+    lastTouch = now;
+    if (down) { tDown = now; longFired = false; }
+    else if (!longFired) { clicks++; tUp = now; }
+  }
+  if (down && !longFired && now - tDown >= 700) {
+    longFired = true;
+    clicks = 0;
+    onLongPress();
+  }
+  if (!down && clicks > 0 && now - tUp >= 300) {    // รอดูว่าจะกดซ้ำไหม
+    int n = clicks;
+    clicks = 0;
+    onClicks(n);
+  }
+}
+#endif
+
 // ====================================================================
 //  ฟิสิกส์ / ทำท่าเองตอนว่าง
 // ====================================================================
@@ -533,8 +595,8 @@ void updatePhysics() {
   }
   // เดินกลับที่ หรือเดินไปหาลูกบอล
   float target = 0;
-  bool chase = page == PAGE_PLAY && ballActive && by > GROUND - BR - 4 && fabs(bvx) < 2.5;
-  if (chase) target = constrain(bx - (MX + 8 * S), -45.0f, 45.0f);
+  bool chase = page == PAGE_PLAY && ballActive && by > GROUND - BALL_RAD - 4 && fabs(bvx) < 2.5;
+  if (chase) target = constrain(bx - (MX + 8 * S), (float)-CHASE, (float)CHASE);
   float d = target - mOffX;
   walking = fabs(d) > 1.5 && !(actOn() && (act == ACT_EAT || act == ACT_DIZZY || act == ACT_FULL));
   if (walking) mOffX += d > 0 ? 1.6 : -1.6;
@@ -558,35 +620,41 @@ void updateBall() {
   bvy += 0.45;
   bx += bvx; by += bvy;
   bAng += bvx * 0.12;
-  if (by + BR > GROUND) {                         // พื้น
-    by = GROUND - BR;
+  if (by + BALL_RAD > GROUND) {                         // พื้น
+    by = GROUND - BALL_RAD;
     if (bvy > 0) bvy = -bvy * 0.65;
     if (fabs(bvy) < 1.2) bvy = 0;
     bvx *= 0.96;
   }
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (bx < BALL_RAD)         { bx = BALL_RAD;         bvx =  fabs(bvx) * 0.85; }   // ขอบจอเหลี่ยม
+  if (bx > SCR_W - BALL_RAD) { bx = SCR_W - BALL_RAD; bvx = -fabs(bvx) * 0.85; }
+  if (by < BALL_TOP + BALL_RAD) { by = BALL_TOP + BALL_RAD;    bvy =  fabs(bvy) * 0.85; }
+#else
   float dx = bx - CX, dy = by - CY, d = sqrt(dx * dx + dy * dy);
-  if (d > 100 - BR) {                             // ขอบจอกลม
+  if (d > 100 - BALL_RAD) {                             // ขอบจอกลม
     float nx = dx / d, ny = dy / d;
-    bx = CX + nx * (100 - BR); by = CY + ny * (100 - BR);
+    bx = CX + nx * (100 - BALL_RAD); by = CY + ny * (100 - BALL_RAD);
     float dot = bvx * nx + bvy * ny;
     if (dot > 0) { bvx = (bvx - 2 * dot * nx) * 0.85; bvy = (bvy - 2 * dot * ny) * 0.85; }
   }
+#endif
   if (dragging) return;
   int mx = mascotX(), my = mascotY();
   int x1 = mx + 2 * S, x2 = mx + 14 * S, y1 = my, y2 = my + 10 * S;
-  if (bx > x1 - BR && bx < x2 + BR && by > y1 - BR && by < y2) {
+  if (bx > x1 - BALL_RAD && bx < x2 + BALL_RAD && by > y1 - BALL_RAD && by < y2) {
     if (by < y1 + 6 && bvy > 0) {                 // ตกใส่หัว
-      by = y1 - BR;
+      by = y1 - BALL_RAD;
       bvy = -fabs(bvy) * 0.8 - 2.5;
       bvx += (bx - (mx + 8 * S)) * 0.06;
       if (!actOn()) startAct(ACT_BUMP, 650);
-    } else if (bx < mx + 8 * S) { bx = x1 - BR; bvx = -fabs(bvx) - 0.5; }
-    else                        { bx = x2 + BR; bvx =  fabs(bvx) + 0.5; }
+    } else if (bx < mx + 8 * S) { bx = x1 - BALL_RAD; bvx = -fabs(bvx) - 0.5; }
+    else                        { bx = x2 + BALL_RAD; bvx =  fabs(bvx) + 0.5; }
   }
   // น้องเตะบอลตอนบอลกลิ้งมาถึงเท้า
-  if (by > GROUND - BR - 3 && millis() - lastKick > 1200 && !falling) {
+  if (by > GROUND - BALL_RAD - 3 && millis() - lastKick > 1200 && !falling) {
     float rel = bx - (mx + 8 * S);
-    if (fabs(rel) < 6 * S + BR + 3) {
+    if (fabs(rel) < 6 * S + BALL_RAD + 3) {
       bvx = rel > 0 ? 4.5 : -4.5;
       bvy = -7.5;
       lastKick = millis();
@@ -626,8 +694,17 @@ void textAt(const char *s, int x, int y, int size, uint16_t color) {
 }
 
 void textCenter(const char *s, int y, int size, uint16_t color) {
+#if CONFIG_IDF_TARGET_ESP32S3
+  int len = strlen(s);
+  while (size > 1 && len * 6 * size > textW) size--;     // ยาวเกินคอลัมน์: ย่อก่อน แล้วค่อยตัด
+  char cut[40];
+  if (len * 6 * size > textW) { strlcpy(cut, s, min((int)sizeof(cut), textW / 6 + 1)); s = cut; }
+  int w = strlen(s) * 6 * size;
+  textAt(s, textCX - w / 2, y, size, color);
+#else
   int w = strlen(s) * 6 * size;
   textAt(s, CX - w / 2, y, size, color);
+#endif
 }
 
 // วาดส่วนโค้ง (องศา: 0 = ขวา, เพิ่มตามเข็มนาฬิกา)
@@ -683,7 +760,7 @@ void drawCookie(int x, int y, int r) {
 }
 
 void drawBall(int x, int y, float ang) {
-  gfx->fillCircle(x, y, BR, C_WHITE);
+  gfx->fillCircle(x, y, BALL_RAD, C_WHITE);
   gfx->fillCircle(x, y, 3, C_EYE);
   for (int i = 0; i < 4; i++) {
     float a = ang + i * PI / 2;
@@ -711,7 +788,7 @@ const Sky SKIES[] = {
   {{ 10,  11,  26}, { 24,  17,  40}, {  0,   0,   0}, {  0,   0,   0}, true,  false},  // อวกาศ
 };
 
-uint16_t skyCache[240];
+uint16_t skyCache[SCR_MAX];
 int skyKey = -1, curSky = SKY_DAY;
 int starX[26], starY[26];
 
@@ -759,8 +836,8 @@ void setSky(int id, bool flash) {
   if (season == SEASON_HOT)  { tr = 14; tg = 5;  tb = -8; }
   if (season == SEASON_RAIN) { tr = -3; tg = 5;  tb = 0; }
   if (season == SEASON_COOL) { tr = -5; tg = 0;  tb = 10; }
-  for (int y = 0; y < 240; y++) {
-    float f = y / 239.0;
+  for (int y = 0; y < SCR_H; y++) {
+    float f = y / (SCR_H - 1.0);
     int r = s.t[0] + (s.b[0] - s.t[0]) * f + tr * f;
     int g = s.t[1] + (s.b[1] - s.t[1]) * f + tg * f;
     int b = s.t[2] + (s.b[2] - s.t[2]) * f + tb * f;
@@ -789,7 +866,7 @@ void hillColors(uint16_t *back, uint16_t *front) {
   *front = rgb565(c[3] * k, c[4] * k, c[5] * k);
 }
 
-int hillBackY(int x) { return 194 + sin(x * 0.035 + 1.0) * 6; }
+int hillBackY(int x) { return HILL_BACK + sin(x * 0.035 + 1.0) * 6; }
 
 // ต้นไม้ประจำฤดู (ด้านซ้ายของเนิน)
 void drawSeasonTree(int x, int season, unsigned long t) {
@@ -832,20 +909,20 @@ void drawSeasonScene(unsigned long t) {
   if (season == SEASON_NONE) return;
   float k = timeLight();
   int hour = isdigit((unsigned char)clockStr[0]) ? atoi(clockStr) : 12;
-  drawSeasonTree(30, season, t);
+  drawSeasonTree(TREE_X, season, t);
 
   if (season == SEASON_HOT) {
     // กลีบดอกราชพฤกษ์ปลิว
     uint16_t petal = darken(rgb565(220, 190, 60), k);
     for (int i = 0; i < 5; i++) {
       int ph = (t / 45 + i * 37) % 140;
-      int x = 26 + ph + (int)(sin(t * 0.003 + i * 2) * 4);
-      int y = 166 + ph / 5 + (int)(sin(t * 0.004 + i) * 3);
+      int x = PETAL_X + ph + (int)(sin(t * 0.003 + i * 2) * 4);
+      int y = PETAL_Y + ph / 5 + (int)(sin(t * 0.004 + i) * 3);
       gfx->fillRect(x, y, 2, 2, petal);
     }
   } else if (season == SEASON_RAIN) {
     // บ่อน้ำ ใบบัว และกบจิ๋ว
-    int px = 176, py = 214;
+    int px = POND_X, py = POND_Y;
     gfx->fillEllipse(px, py, 16, 4, darken(rgb565(45, 80, 115), k));
     gfx->fillEllipse(px - 7, py, 5, 2, darken(rgb565(60, 130, 70), k));
     uint16_t frog = darken(rgb565(90, 160, 70), k);
@@ -859,8 +936,8 @@ void drawSeasonScene(unsigned long t) {
     // หิ่งห้อยตอนกลางคืน
     if (curSky == SKY_NIGHT || curSky == SKY_DUSK) {
       for (int i = 0; i < 6; i++) {
-        int x = 45 + i * 28 + (int)(sin(t * 0.0011 * (i + 1)) * 10);
-        int y = 150 + (int)(cos(t * 0.0013 * (i + 2)) * 14);
+        int x = FIRE_X + i * FIRE_STEP + (int)(sin(t * 0.0011 * (i + 1)) * 10);
+        int y = FIRE_Y + (int)(cos(t * 0.0013 * (i + 2)) * 14);
         bool on = ((t / 180) + i * 3) % 10 < 6;
         gfx->fillRect(x, y, 2, 2, on ? rgb565(200, 240, 90) : rgb565(70, 80, 40));
       }
@@ -870,8 +947,8 @@ void drawSeasonScene(unsigned long t) {
     uint16_t c1 = darken(rgb565(180, 115, 50), k);
     uint16_t c2 = darken(rgb565(140, 85, 45), k);
     for (int i = 0; i < 6; i++) {
-      int y = 40 + ((t / 28 + i * 37) % 170);
-      int x = 25 + (i * 53 + (int)(t / 60)) % 190 + (int)(sin(t * 0.003 + i) * 8);
+      int y = 40 + ((t / 28 + i * 37) % LEAF_H);
+      int x = LEAF_X + (i * 53 + (int)(t / 60)) % LEAF_W + (int)(sin(t * 0.003 + i) * 8);
       uint16_t c = (i % 2) ? c1 : c2;
       if ((t / 250 + i) % 2) { gfx->fillRect(x, y, 3, 2, c); gfx->drawPixel(x + 3, y + 1, c); }
       else                   { gfx->fillRect(x, y, 2, 3, c); gfx->drawPixel(x + 1, y + 3, c); }
@@ -879,16 +956,16 @@ void drawSeasonScene(unsigned long t) {
     // หมอกยามเช้า 5:00-9:00
     if (hour >= 5 && hour < 9) {
       for (int i = 0; i < 2; i++) {
-        int yy = 184 + i * 10;
+        int yy = MIST_Y + i * 10;
         uint16_t mist = towardWhite(bgAt(yy), 0.15);
         int off = (t / (70 + i * 30)) % 60;
-        for (int x = 10 - off; x < 230; x += 60) gfx->drawFastHLine(x, yy, 38, mist);
+        for (int x = 10 - off; x < MIST_END; x += 60) gfx->drawFastHLine(x, yy, 38, mist);
       }
     }
   }
 }
 
-uint16_t bgAt(int y) { return skyCache[constrain(y, 0, 239)]; }
+uint16_t bgAt(int y) { return skyCache[constrain(y, 0, SCR_H - 1)]; }
 
 // ท้องฟ้าตามเวลาจริงจากคอม
 int timeSky() {
@@ -903,15 +980,20 @@ int timeSky() {
 void initStars() {
   uint32_t seed = 12345;
   for (int i = 0; i < 26; i++) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    seed = seed * 1103515245 + 12345; starX[i] = 6 + (seed >> 16) % (SCR_W - 12);
+    seed = seed * 1103515245 + 12345; starY[i] = 8 + (seed >> 16) % STAR_H;
+#else
     do {
       seed = seed * 1103515245 + 12345; starX[i] = 20 + (seed >> 16) % 200;
       seed = seed * 1103515245 + 12345; starY[i] = 18 + (seed >> 16) % 160;
     } while ((starX[i] - CX) * (starX[i] - CX) + (starY[i] - CY) * (starY[i] - CY) > 105 * 105);
+#endif
   }
 }
 
 void drawSky(unsigned long t, bool hills, bool clouds) {
-  for (int y = 0; y < 240; y++) gfx->drawFastHLine(0, y, 240, skyCache[y]);
+  for (int y = 0; y < SCR_H; y++) gfx->drawFastHLine(0, y, SCR_W, skyCache[y]);
   const Sky &s = SKIES[curSky];
 
   if (s.stars) {
@@ -930,8 +1012,8 @@ void drawSky(unsigned long t, bool hills, bool clouds) {
   if (s.clouds && clouds) {
     float k = curSky == SKY_CLOUDY ? 0.12 : 0.18;     // เมฆจางๆ ไม่แย่งความสนใจ
     for (int i = 0; i < 3; i++) {
-      int x = (int)((t / (90 + i * 40) + i * 110) % 330) - 60;
-      int y = 50 + i * 22;
+      int x = (int)((t / (90 + i * 40) + i * 110) % (SCR_W + 90)) - 60;
+      int y = CLOUD_Y0 + i * 22;
       drawCloud(x, y, 7 + i * 2, towardWhite(bgAt(y), k));
     }
   }
@@ -939,11 +1021,11 @@ void drawSky(unsigned long t, bool hills, bool clouds) {
   if (hills && (s.h1[0] | s.h1[1] | s.h1[2])) {
     uint16_t back, front;
     hillColors(&back, &front);
-    for (int x = 0; x < 240; x++) {
+    for (int x = 0; x < SCR_W; x++) {
       int yb = hillBackY(x);
-      gfx->drawFastVLine(x, yb, 240 - yb, back);
-      int yf = 208 + sin(x * 0.05 + 3.0) * 5;
-      gfx->drawFastVLine(x, yf, 240 - yf, front);
+      gfx->drawFastVLine(x, yb, SCR_H - yb, back);
+      int yf = HILL_FRONT + sin(x * 0.05 + 3.0) * 5;
+      gfx->drawFastVLine(x, yf, SCR_H - yf, front);
     }
   }
 }
@@ -1327,12 +1409,24 @@ void drawMainPage(unsigned long t) {
   unsigned long st = t - stateSince;
   bool online = state != ST_OFFLINE;
 
+#if CONFIG_IDF_TARGET_ESP32S3
+  // จอเหลี่ยม: แถบตั้งซ้าย = CPU, ขวา = RAM (แทนวงแหวนของจอกลม)
+  const int gy = GAUGE_Y, gh = GAUGE_H, gw = 7;
+  const int gx[2] = {4, SCR_W - 4 - gw};
+  const int gv[2] = {cpu, ram};
+  for (int i = 0; i < 2; i++) {
+    gfx->fillRoundRect(gx[i], gy, gw, gh, 3, C_TRACK);
+    int h = gh * gv[i] / 100;
+    if (online && h > 0) gfx->fillRoundRect(gx[i], gy + gh - max(h, 6), gw, max(h, 6), 3, loadColor(gv[i]));
+  }
+#else
   arcSeg(110, 118, 125, 235, C_TRACK);
   arcSeg(110, 118, -55, 55, C_TRACK);
   if (online) {
     if (cpu > 0) arcSeg(110, 118, 125, 125 + 110.0 * cpu / 100, loadColor(cpu));
     if (ram > 0) arcSeg(110, 118, 55 - 110.0 * ram / 100, 55, loadColor(ram));
   }
+#endif
 
   const char *title;
   uint16_t titleColor;
@@ -1342,8 +1436,9 @@ void drawMainPage(unsigned long t) {
   applyInteraction(p, t, true);
   bool inter = busy() || walking;
 
-  textCenter(title, 28, 2, titleColor);
-  textCenter(label, 48, 1, C_WHITE);
+  TEXT_COL(INFO_X, INFO_W);
+  textCenter(title, MAIN_TITLE_Y, 2, titleColor);
+  textCenter(label, MAIN_LABEL_Y, 1, C_WHITE);
 
   drawShadow(ox + 8 * S + p.dx, MY + 10 * S + 3, -mOffY);
   drawMascot(p, ox, oy, S);
@@ -1367,7 +1462,7 @@ void drawMainPage(unsigned long t) {
     for (int i = 0; i < 6; i++) {
       if (((t / 150) + i) % 3 == 0) continue;
       float a = i * 60 * DEG_TO_RAD + st * 0.002;
-      int x = CX + cos(a) * 80, y = MY + 40 + p.dy + sin(a) * 52;
+      int x = MX + 8 * S + cos(a) * STAR_R, y = MY + 40 + p.dy + sin(a) * 52;
       uint16_t c = (i % 2) ? C_YELLOW : C_WHITE;
       gfx->drawFastHLine(x - 3, y, 7, c);
       gfx->drawFastVLine(x, y - 3, 7, c);
@@ -1385,22 +1480,33 @@ void drawMainPage(unsigned long t) {
 
   if (online) {
     char buf[32];
+#if CONFIG_IDF_TARGET_ESP32S3
+    textCenter(tokStr, TOK_Y, 3, C_WHITE);
+    textCenter("tokens today", TOKLBL_Y, 1, C_TXT2);
+    const int loadY = LOAD_Y;
+#else
     // "20.16M tokens": ตัวเลขสีขาว + คำว่า tokens สีอ่อน
     int tw = (strlen(tokStr) + 7) * 12;
     int tx = CX - tw / 2;
     textAt(tokStr, tx, 160, 2, C_WHITE);
     textAt(" tokens", tx + strlen(tokStr) * 12, 160, 2, C_TXT2);
+    const int loadY = 180;
+#endif
 
     // "CPU xxx%   RAM xxx%" = 19 ตัวอักษร
+#if CONFIG_IDF_TARGET_ESP32S3
+    int x0 = INFO_X - 19 * 3;
+#else
     int x0 = CX - 19 * 3;
+#endif
     snprintf(buf, sizeof(buf), "CPU %3d%%", cpu);
-    textAt(buf, x0, 180, 1, loadColor(cpu));
+    textAt(buf, x0, loadY, 1, loadColor(cpu));
     snprintf(buf, sizeof(buf), "RAM %3d%%", ram);
-    textAt(buf, x0 + 11 * 6, 180, 1, loadColor(ram));
+    textAt(buf, x0 + 11 * 6, loadY, 1, loadColor(ram));
 
-    textCenter(clockStr, 194, 2, C_TXT2);
+    textCenter(clockStr, MAIN_CLOCK_Y, CLOCK_SZ, C_TXT2);
   } else {
-    textCenter("connect USB", 170, 1, C_GREY);
+    textCenter("connect USB", OFFLINE_Y, 1, C_GREY);
   }
 }
 
@@ -1408,35 +1514,36 @@ void drawMainPage(unsigned long t) {
 //  หน้า 1: เครื่อง
 // ====================================================================
 void drawBar(const char *name, int v, int y) {
-  textAt(name, 38, y, 2, C_WHITE);
+  textAt(name, BAR_X, y, 2, C_WHITE);
   char buf[8];
   snprintf(buf, sizeof(buf), "%d%%", v);
-  textAt(buf, 202 - strlen(buf) * 12, y, 2, loadColor(v));
-  gfx->fillRoundRect(38, y + 19, 164, 7, 3, C_TRACK);
-  int w = 164 * v / 100;
-  if (w > 0) gfx->fillRoundRect(38, y + 19, max(w, 6), 7, 3, loadColor(v));
+  textAt(buf, BAR_X + BAR_W - strlen(buf) * 12, y, 2, loadColor(v));
+  gfx->fillRoundRect(BAR_X, y + 19, BAR_W, 7, 3, C_TRACK);
+  int w = BAR_W * v / 100;
+  if (w > 0) gfx->fillRoundRect(BAR_X, y + 19, max(w, 6), 7, 3, loadColor(v));
 }
 
 void drawSystemPage() {
-  textCenter("SYSTEM", 26, 2, C_CLAY);
+  textCenter("SYSTEM", PAGE_TITLE_Y, 2, C_CLAY);
   if (state == ST_OFFLINE) {
     textCenter("no data", 110, 2, C_GREY);
     return;
   }
-  drawBar("CPU", cpu, 54);
-  drawBar("RAM", ram, 88);
-  if (haveExtra) drawBar("DISK", disk, 122);
+  drawBar("CPU", cpu, BAR_Y);
+  drawBar("RAM", ram, BAR_Y + BAR_DY);
+  if (haveExtra) drawBar("DISK", disk, BAR_Y + 2 * BAR_DY);
 
   char buf[40];
+  TEXT_COL(SYS_X, 130);
   if (haveExtra) {
     snprintf(buf, sizeof(buf), "down %s/s", netDn);
-    textCenter(buf, 160, 1, C_GREEN);
+    textCenter(buf, NET_Y, 1, C_GREEN);
     snprintf(buf, sizeof(buf), "up %s/s", netUp);
-    textCenter(buf, 172, 1, C_BLUE);
+    textCenter(buf, NET_Y + NET_DY, 1, C_BLUE);
     snprintf(buf, sizeof(buf), "uptime %s", uptimeStr);
-    textCenter(buf, 184, 1, C_TXT2);
+    textCenter(buf, NET_Y + 2 * NET_DY, 1, C_TXT2);
   }
-  textCenter(clockStr, 198, 2, C_TXT2);
+  textCenter(clockStr, PAGE_CLOCK_Y, CLOCK_SZ, C_TXT2);
 }
 
 // ====================================================================
@@ -1450,12 +1557,16 @@ void fmtTok(long v, char *buf, int n) {
 
 // กราฟแท่งโทเค็น 7 วัน (แตะแท่งเพื่อดูค่า, แตะที่อื่นเพื่อปิด)
 void drawTokenGraph(unsigned long t) {
-  textCenter("7 DAYS", 24, 2, C_CLAY);
+  TEXT_COL(GRAPH_X, 108);
+  textCenter("7 DAYS", GRAPH_TITLE_Y, 2, C_CLAY);
   if (!histValid) {
     textCenter("loading...", 110, 1, C_TXT2);
     return;
   }
 
+#if !HAS_TOUCH
+  histSel = (6 + (t - graphOpenT) / 2000) % 7;       // ไม่มีทัช: ไล่ดูทีละวันเอง
+#endif
   long mx = 1, total = 0;
   int maxI = 6;
   for (int i = 0; i < 7; i++) {
@@ -1467,7 +1578,7 @@ void drawTokenGraph(unsigned long t) {
   char buf[32], v[16];
   fmtTok(histVal[histSel], v, sizeof(v));
   snprintf(buf, sizeof(buf), "%s %s", histSel == 6 ? "today" : histDay[histSel], v);
-  textCenter(buf, 44, 1, C_WHITE);
+  textCenter(buf, GRAPH_SEL_Y, 1, C_WHITE);
 
   // เส้นฐาน + แท่ง (โตขึ้นตอนเปิด)
   float grow = min(1.0f, (t - graphOpenT) / 450.0f);
@@ -1485,7 +1596,7 @@ void drawTokenGraph(unsigned long t) {
     }
     if (i == histSel) gfx->drawRect(x - 3, GRAPH_BASE - max(h, 0) - 3, GRAPH_BW + 6, max(h, 0) + 6, C_YELLOW);
     if (i == maxI) topOfMax = GRAPH_BASE - h;
-    textAt(histDay[i], x + 2, GRAPH_BASE + 5, 1, i == histSel ? C_YELLOW : (i == 6 ? C_CLAY : C_TXT2));
+    textAt(histDay[i], x + (GRAPH_BW - 12) / 2, GRAPH_BASE + 5, 1, i == histSel ? C_YELLOW : (i == 6 ? C_CLAY : C_TXT2));
   }
 
   // น้องตัวจิ๋วยืนบนแท่งที่สูงที่สุด
@@ -1501,19 +1612,42 @@ void drawTokenGraph(unsigned long t) {
 
   fmtTok(total, v, sizeof(v));
   snprintf(buf, sizeof(buf), "total %s", v);
-  textCenter(buf, 180, 1, C_WHITE);
+  textCenter(buf, GRAPH_TOTAL_Y, 1, C_WHITE);
   fmtTok(total / 7, v, sizeof(v));
   snprintf(buf, sizeof(buf), "avg %s / day", v);
-  textCenter(buf, 192, 1, C_TXT2);
+  textCenter(buf, GRAPH_AVG_Y, 1, C_TXT2);
 }
 
 void drawClaudePage(unsigned long t) {
   if (claudeGraph) { drawTokenGraph(t); return; }
-  textCenter("CLAUDE", 26, 2, C_CLAY);
+  TEXT_COL(CL_LEFT, 156);
+  textCenter("CLAUDE", PAGE_TITLE_Y, 2, C_CLAY);
 
   const char *title;
   uint16_t titleColor;
   Pose p = statePose(t, &title, &titleColor);
+#if CONFIG_IDF_TARGET_ESP32S3
+  drawMascot(p, CL_LEFT - 48, CL_M_Y, 6);
+  if (state == ST_OFFLINE) {
+    textCenter(title, CL_ST_Y, 2, titleColor);
+    return;
+  }
+  char buf[40];
+  textCenter(title, CL_ST_Y, 2, titleColor);
+  unsigned long sec = (t - stateSince) / 1000;
+  snprintf(buf, sizeof(buf), "%lu:%02lu", sec / 60, sec % 60);
+  textCenter(buf, CL_TIME_Y, 2, titleColor);
+  TEXT_COL(INFO_X, 168);
+  textCenter(tokStr, CL_TOK_Y, 3, C_WHITE);
+  textCenter("tokens today", CL_TOKLBL_Y, 1, C_TXT2);
+  if (haveExtra) {
+    snprintf(buf, sizeof(buf), "%d msgs  -  %d active", msgs, sessions);
+    textCenter(buf, CL_MSG_Y, 1, C_TXT2);
+  }
+  textCenter(label, CL_LABEL_Y, 1, C_TXT2);
+  textCenter(clockStr, CL_CLOCK_Y, CLOCK_SZ, C_TXT2);
+  textCenter("BOOT x2: 7 days", CL_HINT_Y, 1, C_GREY);
+#else
   drawMascot(p, CX - 32, 50, 4);
 
   if (state == ST_OFFLINE) {
@@ -1534,7 +1668,8 @@ void drawClaudePage(unsigned long t) {
     textCenter(buf, 170, 1, C_TXT2);
   }
   textCenter(label, 184, 1, C_TXT2);
-  textCenter(clockStr, 198, 2, C_TXT2);
+  textCenter(clockStr, PAGE_CLOCK_Y, CLOCK_SZ, C_TXT2);
+#endif
 }
 
 // ====================================================================
@@ -1561,8 +1696,14 @@ void drawSun(int x, int y, unsigned long t) {
 void drawMoon(int x, int y, unsigned long t) {
   gfx->fillCircle(x, y, 11, C_MOON);
   gfx->fillCircle(x + 6, y - 4, 10, bgAt(y - 4));
+#if CONFIG_IDF_TARGET_ESP32S3
+  const bool land = SCR_W > SCR_H;
+  const int sx[] = {26, 54, 90, land ? 176 : 150, 18, 110};
+  const int sy[] = {land ? 40 : 66, land ? 14 : 52, land ? 24 : 60, land ? 14 : 104, land ? 66 : 98, land ? 50 : 90};
+#else
   const int sx[] = {60, 88, 150, 176, 70, 190};
   const int sy[] = {66, 52, 50, 92, 92, 70};
+#endif
   for (int i = 0; i < 6; i++) {
     if (((t / 400) + i * 3) % 7 == 0) continue;     // กระพริบ
     gfx->drawPixel(sx[i], sy[i], C_WHITE);
@@ -1612,9 +1753,10 @@ uint16_t pmColor(int pm) {         // เกณฑ์ PM2.5 ของไทย
 }
 
 void drawWeatherPage(unsigned long t) {
-  const int s = 5, ox = CX - 8 * s, oy = 96;
+  const int s = WX_S, ox = WX_MCX - 8 * s, oy = WX_Y;
 
-  textCenter(wxValid ? wxCity : "WEATHER", 22, 2, C_CLAY);
+  TEXT_COL(WX_X, 160);
+  textCenter(wxValid ? wxCity : "WEATHER", WX_CITY_Y, 2, C_CLAY);
   if (!wxValid) {
     Pose p;
     p.dy = ((t / 700) % 2) ? 1 : 0;
@@ -1623,7 +1765,7 @@ void drawWeatherPage(unsigned long t) {
     applyInteraction(p, t, false);
     drawMascot(p, ox, oy, s);
     drawActOverlay(ox, oy + p.dy * s / S, s, t, false);
-    textCenter("loading weather...", 160, 1, C_TXT2);
+    textCenter("loading weather...", WX_LOAD_Y, 1, C_TXT2);
     return;
   }
 
@@ -1633,35 +1775,40 @@ void drawWeatherPage(unsigned long t) {
 
   // ท้องฟ้า
   if (wxCat == WC_CLEAR || wxCat == WC_PARTLY) {
-    if (wxDay) drawSun(170, 66, t);
-    else       drawMoon(170, 66, t);
-    if (wxCat == WC_PARTLY) drawCloud(126 + (int)(sin(t * 0.0006) * 6), 72, 9, C_CLOUD);
+    if (wxDay) drawSun(SUN_X, SUN_Y, t);
+    else       drawMoon(SUN_X, SUN_Y, t);
+    if (wxCat == WC_PARTLY) drawCloud(SUN_X - 44 + (int)(sin(t * 0.0006) * 6), PARTLY_Y, 9, C_CLOUD);
   } else if (wxCat == WC_CLOUDY) {
-    drawCloud(48 + (t / 90) % 40, 64, 9, C_CLOUD2);
-    drawCloud(132 - (t / 120) % 30, 72, 11, C_CLOUD);
+    drawCloud(CLOUD1_X + (t / 90) % 40, CLOUD1_Y, 9, C_CLOUD2);
+    drawCloud(CLOUD2_X - (t / 120) % 30, CLOUD2_Y, 11, C_CLOUD);
   } else if (wxCat == WC_FOG) {
     for (int i = 0; i < 4; i++) {
       int off = (t / (60 + i * 20)) % 50;
-      for (int x = 24 - off; x < 216; x += 50)
-        gfx->drawFastHLine(x, 58 + i * 11, 32, C_CLOUD2);
+      for (int x = 24 - off; x < SCR_W - 24; x += 50)
+        gfx->drawFastHLine(x, FOG_Y + i * 11, 32, C_CLOUD2);
     }
   }
 
   // ฝน
-  const int umbR = 40, umbCX = CX, umbCY = oy - 6;
+  const int umbR = UMB_R, umbCX = WX_MCX, umbCY = oy - 6;
   if (wet) {
     int drops = wxCat == WC_STORM ? 22 : 15;
     for (int i = 0; i < drops; i++) {
-      int x = 30 + (i * 37) % 180;
-      int y = 46 + ((t / 9) + i * 29) % 100;
+      int x = RAIN_X + (i * 37) % RAIN_W;
+      int y = RAIN_Y + ((t / 9) + i * 29) % RAIN_H;
       if (abs(x - umbCX) < umbR && y > umbCY - umbR - 4) continue;   // ใต้ร่มไม่เปียก
       gfx->drawLine(x, y, x - 2, y + 6, C_RAIN);
     }
     drawUmbrella(umbCX, umbCY, umbR, oy);
   }
   if (flash) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    const int bxs[] = {30 + BOLT_DX, 20 + BOLT_DX, 30 + BOLT_DX, 16 + BOLT_DX};
+    const int bys[] = {52 + BOLT_DY, 80 + BOLT_DY, 80 + BOLT_DY, 114 + BOLT_DY};
+#else
     const int bxs[] = {58, 48, 58, 44};
     const int bys[] = {50, 72, 72, 100};
+#endif
     for (int i = 0; i < 3; i++)
       for (int d = 0; d < 3; d++)
         gfx->drawLine(bxs[i] + d, bys[i], bxs[i + 1] + d, bys[i + 1], C_YELLOW);
@@ -1691,28 +1838,28 @@ void drawWeatherPage(unsigned long t) {
   char buf[40];
   snprintf(buf, sizeof(buf), "%d", wxTemp);
   int w = strlen(buf) * 18;
-  int x0 = CX - (w + 22) / 2;
-  textAt(buf, x0, 150, 3, C_WHITE);
-  gfx->drawCircle(x0 + w + 5, 154, 3, 0x0000);
-  gfx->drawCircle(x0 + w + 4, 153, 3, C_WHITE);
-  gfx->drawCircle(x0 + w + 4, 153, 2, C_WHITE);
-  textAt("C", x0 + w + 10, 150, 2, C_WHITE);
+  int x0 = WX_X - (w + 22) / 2;
+  textAt(buf, x0, WX_TEMP_Y, 3, C_WHITE);
+  gfx->drawCircle(x0 + w + 5, WX_TEMP_Y + 4, 3, 0x0000);
+  gfx->drawCircle(x0 + w + 4, WX_TEMP_Y + 3, 3, C_WHITE);
+  gfx->drawCircle(x0 + w + 4, WX_TEMP_Y + 3, 2, C_WHITE);
+  textAt("C", x0 + w + 10, WX_TEMP_Y, 2, C_WHITE);
 
   snprintf(buf, sizeof(buf), "%s, feels %d", wxDesc, wxFeels);
-  textCenter(buf, 178, 1, C_TXT2);
+  textCenter(buf, WX_DESC_Y, 1, C_TXT2);
   snprintf(buf, sizeof(buf), "H %d  L %d  RH %d%%", wxMax, wxMin, wxHum);
-  textCenter(buf, 190, 1, C_WHITE);
+  textCenter(buf, WX_HL_Y, 1, C_WHITE);
 
   char pmb[16], rnb[16];
   if (wxPm >= 0) snprintf(pmb, sizeof(pmb), "PM2.5 %d", wxPm); else pmb[0] = 0;
   snprintf(rnb, sizeof(rnb), "rain %d%%", wxRain);
   int total = (strlen(pmb) + (pmb[0] ? 3 : 0) + strlen(rnb)) * 6;
-  int px = CX - total / 2;
+  int px = WX_X - total / 2;
   if (pmb[0]) {
-    textAt(pmb, px, 202, 1, pmColor(wxPm));
+    textAt(pmb, px, WX_PM_Y, 1, pmColor(wxPm));
     px += (strlen(pmb) + 3) * 6;
   }
-  textAt(rnb, px, 202, 1, C_RAIN);
+  textAt(rnb, px, WX_PM_Y, 1, C_RAIN);
 }
 
 // ====================================================================
@@ -1720,29 +1867,30 @@ void drawWeatherPage(unsigned long t) {
 // ====================================================================
 void drawPlayPage(unsigned long t) {
   // ค่าความรัก
-  drawHeart(60, 25, 2, C_PINK);
-  gfx->fillRoundRect(80, 28, 80, 7, 3, C_TRACK);
+  drawHeart(AFF_X, 25, 2, C_PINK);
+  gfx->fillRoundRect(AFF_X + 20, 28, 80, 7, 3, C_TRACK);
   int w = 80 * aff / 100;
-  if (w > 0) gfx->fillRoundRect(80, 28, max(w, 6), 7, 3, C_PINK);
+  if (w > 0) gfx->fillRoundRect(AFF_X + 20, 28, max(w, 6), 7, 3, C_PINK);
   char buf[16];
   snprintf(buf, sizeof(buf), "%d", aff);
-  textAt(buf, 165, 28, 1, C_WHITE);
+  textAt(buf, AFF_X + 105, 28, 1, C_WHITE);
   const char *mood; uint16_t mc;
   if (aff >= 80)      { mood = "loves you <3"; mc = C_PINK; }
   else if (aff >= 50) { mood = "happy";        mc = C_GREEN; }
   else if (aff >= 25) { mood = "okay";         mc = C_YELLOW; }
   else                { mood = "lonely...";    mc = C_BLUE; }
-  textCenter(mood, 42, 1, mc);
+  TEXT_COL(MOOD_X, 120);
+  textCenter(mood, MOOD_Y, 1, mc);
 
   // สนามหญ้า
   {
     uint16_t edge, grass;
     hillColors(&edge, &grass);
     uint16_t tuft = towardWhite(edge, 0.12);
-    gfx->fillRect(0, GROUND, 240, 240 - GROUND, grass);
-    gfx->drawFastHLine(0, GROUND, 240, edge);
-    gfx->drawFastHLine(0, GROUND + 1, 240, edge);
-    for (int x = 30; x < 214; x += 13) {
+    gfx->fillRect(0, GROUND, SCR_W, SCR_H - GROUND, grass);
+    gfx->drawFastHLine(0, GROUND, SCR_W, edge);
+    gfx->drawFastHLine(0, GROUND + 1, SCR_W, edge);
+    for (int x = TUFT_X0; x < TUFT_X1; x += 13) {
       int h = 3 + (x * 7) % 3;
       gfx->drawLine(x, GROUND, x - 2, GROUND - h, tuft);
       gfx->drawLine(x, GROUND, x + 2, GROUND - h, tuft);
@@ -1764,7 +1912,7 @@ void drawPlayPage(unsigned long t) {
   drawMascot(p, ox, oy, S);
   drawActOverlay(ox, oy + p.dy, S, t, true);
   if (ballActive) {
-    float h = GROUND - (by + BR);
+    float h = GROUND - (by + BALL_RAD);
     uint16_t hb, hf;
     hillColors(&hb, &hf);
     gfx->fillEllipse((int)bx, GROUND + 1, max(2, (int)(7 - h / 12)), 2, darken(hf, 0.6));
@@ -1774,11 +1922,15 @@ void drawPlayPage(unsigned long t) {
   if (ballActive) drawBall((int)bx, (int)by, bAng);
 
   // ปุ่ม
-  gfx->fillCircle(88, 194, 17, C_TRACK);
-  drawCookie(88, 194, 9);
-  gfx->fillCircle(152, 194, 17, C_TRACK);
-  drawBall(152, 194, 0.4);
-  if (ballActive) gfx->drawCircle(152, 194, 18, C_CLAY);
+  gfx->fillCircle(COOKIE_X, BTN_Y, 17, C_TRACK);
+  drawCookie(COOKIE_X, BTN_Y, 9);
+  gfx->fillCircle(BALLBTN_X, BTN_Y, 17, C_TRACK);
+  drawBall(BALLBTN_X, BTN_Y, 0.4);
+  if (ballActive) gfx->drawCircle(BALLBTN_X, BTN_Y, 18, C_CLAY);
+#if !HAS_TOUCH
+  TEXT_COL(PLAYHINT_X, 90);
+  textCenter("BOOT x2: play", PLAYHINT_Y, 1, C_TXT2);
+#endif
 }
 
 // ====================================================================
@@ -1793,6 +1945,7 @@ void drawFrame() {
   maybeIdleAct();
 
   // พื้นหลังของแต่ละหน้า
+  TEXT_COL(CX, SCR_W);
   useSeason = page == PAGE_MAIN || page == PAGE_PLAY;
   if (page == PAGE_MAIN) {
     setSky(timeSky(), false);
@@ -1828,36 +1981,70 @@ void drawFrame() {
 
   // จุดบอกหน้า
   for (int i = 0; i < NUM_PAGES; i++)
-    gfx->fillCircle(CX - 20 + i * 10, 224, i == page ? 3 : 2, i == page ? C_CLAY : C_TRACK);
+    gfx->fillCircle(CX - 20 + i * 10, DOTS_Y, i == page ? 3 : 2, i == page ? C_CLAY : C_TRACK);
 
   // ข้อความแจ้งชั่วคราว
   if (t < toastUntil) {
     int tw = strlen(toast) * 12 + 16;
-    gfx->fillRoundRect(CX - tw / 2, 104, tw, 30, 8, C_TRACK);
-    textCenter(toast, 112, 2, C_WHITE);
+    TEXT_COL(CX, SCR_W);
+    gfx->fillRoundRect(CX - tw / 2, TOAST_Y, tw, 30, 8, C_TRACK);
+    textCenter(toast, TOAST_Y + 8, 2, C_WHITE);
   }
 
   gfx->flush();
 }
 
+#if CONFIG_IDF_TARGET_ESP32S3
+// หมุนจอ: เปลี่ยนตำแหน่งภาพทั้งชุด สร้างบัฟเฟอร์ใหม่ตามขนาด แล้วจำค่าไว้
+void useRotation(int r) {
+  rotation = r;
+  applyLayout(r & 1);
+  delete gfx;
+  gfx = new Arduino_Canvas(SCR_W, SCR_H, panel);
+  gfx->begin(GFX_SKIP_OUTPUT_BEGIN);
+  panel->setRotation(r);
+  skyKey = -1;                     // ไล่สีท้องฟ้าใหม่ตามความสูงจอ
+  initStars();
+  mOffX = mOffY = mVY = 0;
+  ballActive = cookieActive = false;
+}
+
+void setRotation(int r) {
+  if (r == rotation) return;
+  useRotation(r);
+  prefs.putInt("rot", r);
+}
+#endif
+
 void setup() {
+#if CONFIG_IDF_TARGET_ESP32S3
+  Serial.setRxBufferSize(1024);     // จอใหญ่กว่า วาดนานกว่า กันข้อความตกหล่น
+#endif
   Serial.begin(115200);
   randomSeed(esp_random());
   initStars();
 
   ledcAttach(TFT_BL, 5000, 8);
   setBrightness(0);
-  gfx->begin(40000000);
+  gfx->begin(TFT_HZ);
 
+#if HAS_TOUCH
   pinMode(TP_INT, INPUT_PULLUP);
   pinMode(TP_RST, OUTPUT);
   digitalWrite(TP_RST, LOW);  delay(20);
   digitalWrite(TP_RST, HIGH); delay(100);
   Wire.begin(TP_SDA, TP_SCL, 400000);
   tpWrite(0xFE, 0x01);   // ปิด auto-sleep ของชิปทัช
+#else
+  pinMode(BTN_PIN, INPUT_PULLUP);
+  rgbLedWrite(RGB_PIN, 0, 0, 0);    // ดับไฟ RGB บนบอร์ด
+#endif
 
   prefs.begin("buddy", false);
   aff = prefs.getInt("aff", 50);
+#if CONFIG_IDF_TARGET_ESP32S3
+  useRotation(prefs.getInt("rot", 0) & 3);
+#endif
 
   stateSince = millis();
   lastDecay = lastAffSave = millis();
@@ -1870,7 +2057,11 @@ void loop() {
   pollSerial();
   if (now - lastTp >= 15) {
     lastTp = now;
+#if HAS_TOUCH
     pollTouch();
+#else
+    pollButton();
+#endif
   }
   // ใช้ millis() ใหม่ เพราะ pollTouch() อาจตั้ง lastTouch ให้ใหม่กว่า now (ถ้าใช้ now จะลบแล้วค่าวนกลายเป็นเลขใหญ่)
   if (page != PAGE_MAIN && page != PAGE_PLAY && millis() - lastTouch > 30000UL) page = PAGE_MAIN;
@@ -1886,10 +2077,14 @@ void loop() {
   if (now - lastFrame >= 40) {      // ~25 fps
     lastFrame = now;
     drawFrame();
-    if (shotPending) {              // ภาพหน้าจอ: RGB565 little-endian 240x240
+    if (shotPending) {              // ภาพหน้าจอ: RGB565 little-endian ขนาดเต็มจอ
       shotPending = false;
-      Serial.print("SHOT240\n");
-      Serial.write((uint8_t *)gfx->getFramebuffer(), 240 * 240 * 2);
+      #if CONFIG_IDF_TARGET_ESP32S3
+      Serial.printf("SHOT%dx%d\n", SCR_W, SCR_H);
+#else
+      Serial.print(SHOT_TAG);
+#endif
+      Serial.write((uint8_t *)gfx->getFramebuffer(), SCR_W * SCR_H * 2);
       Serial.print("\nEND\n");
       Serial.flush();
     }
