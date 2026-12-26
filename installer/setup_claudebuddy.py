@@ -9,25 +9,45 @@ ClaudeBuddySetup - ตัวติดตั้ง/ถอนการติดต
   --silent                  ไม่แสดงหน้าต่าง ใช้ค่าตามตัวเลือก
   --dir PATH                โฟลเดอร์ที่จะติดตั้ง
   --city NAME               ชื่อจังหวัด (ภาษาอังกฤษ ตามรายการ CITIES)
+  --board ID                c3-round128 หรือ s3-lcd147
+  --rotation 0..3           ทิศทางจอของ s3-lcd147 (0/2 แนวตั้ง, 1/3 แนวนอน)
+  --flash --port COMx       ลงเฟิร์มแวร์ของบอร์ดที่เลือกด้วย
   --no-startup --no-desktop --no-startmenu --no-register --no-launch
 """
 
 import argparse
+import gc
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import winreg
 
 APP = "ClaudeBuddy"
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 EXE = "ClaudeBuddy.exe"
 UNINSTALLER = "Uninstall ClaudeBuddy.exe"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeBuddy"
 DEFAULT_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", APP)
 NO_WINDOW = 0x08000000
+ESPRESSIF_VID = 0x303A
+
+# บอร์ดที่รองรับ: (id ตรงกับ BOARD_ID ใน firmware/ClaudeBuddy/board.h, ชื่อที่แสดง, ชิป)
+BOARDS = [
+    ("c3-round128", 'ESP32-C3 จอกลม 1.28" มีทัช (ESP32-2424S012)', "esp32c3"),
+    ("s3-lcd147", 'ESP32-S3-LCD-1.47 จอเหลี่ยม 172x320 (Waveshare)', "esp32s3"),
+]
+ROTATABLE = ("s3-lcd147",)
+# ทิศทางจอ (ตัวเลขตรงกับคำสั่ง O|n ของเฟิร์มแวร์ และเมนู "การวางจอ" ใน pc_monitor.py)
+ROTATIONS = [(0, "แนวตั้ง"), (1, "แนวนอน แบบที่ 1"), (3, "แนวนอน แบบที่ 2 (กลับหัว)"), (2, "แนวตั้ง กลับหัว")]
+# ไฟล์เฟิร์มแวร์ของแต่ละบอร์ด ไม่แตะช่วง nvs จึงเก็บค่าความรักของน้องไว้ได้
+FLASH_FILES = [("0x0", "bootloader.bin"), ("0x8000", "partitions.bin"),
+               ("0xe000", "boot_app0.bin"), ("0x10000", "app.bin")]
 
 # (ชื่อไทย, ชื่ออังกฤษที่แสดงบนจอ, lat, lon)
 CITIES = [
@@ -57,6 +77,86 @@ CITIES = [
 def resource(name):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
+
+
+def firmware_dir(board_id):
+    d = resource(os.path.join("firmware", board_id))
+    if not os.path.isdir(d):                       # ตอนรันเป็น .py
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "firmware", board_id)
+    return d
+
+
+def esp_ports():
+    """บอร์ด Espressif ที่เสียบอยู่: [(พอร์ต, หมายเลขบอร์ด)]"""
+    from serial.tools import list_ports
+    return [(p.device, (p.serial_number or "").upper())
+            for p in list_ports.comports() if p.vid == ESPRESSIF_VID]
+
+
+class _Capture:
+    """รับข้อความจาก esptool (โปรแกรมแบบหน้าต่างไม่มี stdout)"""
+    encoding = "utf-8"
+
+    def __init__(self):
+        self.text = ""
+
+    def write(self, s):
+        self.text += s
+        return len(s)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+def flash_board(board_id, port, log=print):
+    """ลงเฟิร์มแวร์ esptool จะหยุดเองก่อนเขียน ถ้าชิปไม่ตรงกับบอร์ดที่เลือก"""
+    chip = next(b[2] for b in BOARDS if b[0] == board_id)
+    argv = ["--chip", chip, "--port", port, "write-flash"]
+    for addr, name in FLASH_FILES:
+        path = os.path.join(firmware_dir(board_id), name)
+        if not os.path.exists(path):
+            raise RuntimeError(f"ไม่พบไฟล์เฟิร์มแวร์: {path}")
+        argv += [addr, path]
+
+    cap, result = _Capture(), {}
+
+    def work():
+        old = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = cap
+        try:
+            import esptool
+            esptool.main(argv)
+            result["ok"] = True
+        except BaseException as e:                 # รวม SystemExit จาก esptool
+            result["error"] = str(e)
+        finally:
+            sys.stdout, sys.stderr = old
+        gc.collect()                               # ถ้าล้มเหลว esptool ไม่ปิดพอร์ตเอง ต้องเก็บกวาดก่อนลองใหม่
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    last = None
+    while th.is_alive():
+        pct = re.findall(r"([\d.]+)%", cap.text)
+        msg = f"กำลังลงเฟิร์มแวร์ที่ {port}... " + (f"{float(pct[-1]):.0f}%" if pct else "กำลังเชื่อมต่อ")
+        if msg != last or log is not print:        # หน้าต่างต้องอัปเดตตลอด ไม่งั้นจะค้าง
+            log(msg)
+            last = msg
+        time.sleep(0.1)
+
+    verified = cap.text.count("Hash of data verified")
+    if result.get("ok") and verified == len(FLASH_FILES):
+        log("ลงเฟิร์มแวร์เสร็จแล้ว")
+        return
+    detail = (result.get("error") or "").strip() + "\n" + cap.text[-600:]
+    if re.search(r"This chip is|Wrong .*chip|not ESP32", detail, re.I):
+        raise RuntimeError(f"ชิปบนบอร์ดที่ {port} ไม่ตรงกับบอร์ดที่เลือก ยังไม่ได้เขียนอะไรลงบอร์ด\n\n{detail.strip()}")
+    raise RuntimeError(f"ลงเฟิร์มแวร์ที่ {port} ไม่สำเร็จ\n"
+                       "ลองปิดโปรแกรมที่ใช้พอร์ตนี้อยู่ หรือกดปุ่ม BOOT ค้างไว้ตอนเสียบสาย แล้วลองใหม่\n\n"
+                       + detail.strip())
 
 
 def shell_folder(csidl):
@@ -113,6 +213,10 @@ def install(opts, log=print):
     d = opts["dir"]
     log("กำลังปิด ClaudeBuddy ที่เปิดอยู่...")
     stop_running()
+    flashed_serial = None
+    if opts.get("flash_port"):
+        flashed_serial = dict(esp_ports()).get(opts["flash_port"], "")
+        flash_board(opts["board"], opts["flash_port"], log)
     os.makedirs(d, exist_ok=True)
 
     log("กำลังคัดลอกไฟล์...")
@@ -125,7 +229,8 @@ def install(opts, log=print):
 
     # ตั้งค่า: เก็บค่าเดิมไว้ถ้าเคยติดตั้งแล้ว เปลี่ยนเฉพาะตำแหน่งอากาศ
     cfg_path = os.path.join(d, "claudebuddy.json")
-    cfg = {"city": "Bangkok", "lat": 13.7563, "lon": 100.5018, "port": "", "sleep_after_min": 5}
+    cfg = {"city": "Bangkok", "lat": 13.7563, "lon": 100.5018, "port": "", "serial": "",
+           "sleep_after_min": 5}
     if os.path.exists(cfg_path):
         try:
             with open(cfg_path, encoding="utf-8") as f:
@@ -134,6 +239,16 @@ def install(opts, log=print):
             pass
     _, en, lat, lon = opts["city"]
     cfg.update({"city": en, "lat": lat, "lon": lon})
+    if opts.get("board"):
+        if cfg.get("board") not in (None, opts["board"]):
+            cfg["serial"] = ""                     # เปลี่ยนรุ่นบอร์ด: เลิกผูกกับบอร์ดตัวเก่า
+        cfg["board"] = opts["board"]
+        if opts["board"] not in ROTATABLE:
+            cfg.pop("rotation", None)
+        elif opts.get("rotation") is not None:
+            cfg["rotation"] = opts["rotation"]
+    if flashed_serial is not None:                 # ผูกกับบอร์ดที่เพิ่งแฟลช ไม่ไปจับ ESP32 ตัวอื่น
+        cfg["serial"], cfg["port"] = flashed_serial, ""
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
@@ -242,18 +357,53 @@ def gui_install(args):
     ttk.Combobox(root, textvariable=city_var, values=names, state="readonly", width=30, font=F).grid(
         row=3, column=1, sticky="w", pady=4)
 
+    tk.Label(root, text="รุ่นบอร์ด:", font=F).grid(row=4, column=0, sticky="w", **pad)
+    board_names = [b[1] for b in BOARDS]
+    board_var = tk.StringVar(value=board_names[0])
+    board_box = ttk.Combobox(root, textvariable=board_var, values=board_names, state="readonly", width=44, font=F)
+    board_box.grid(row=4, column=1, columnspan=2, sticky="w", pady=4)
+
+    tk.Label(root, text="การวางจอ:", font=F).grid(row=5, column=0, sticky="w", **pad)
+    rot_names = [r[1] for r in ROTATIONS]
+    rot_var = tk.StringVar(value=rot_names[0])
+    rot_box = ttk.Combobox(root, textvariable=rot_var, values=rot_names, width=30, font=F)
+    rot_box.grid(row=5, column=1, sticky="w", pady=4)
+
+    def board_id():
+        return next(b[0] for b in BOARDS if b[1] == board_var.get())
+
+    def refresh_rotation(_event=None):             # จอกลมไม่ต้องหมุน
+        rot_box.config(state="readonly" if board_id() in ROTATABLE else "disabled")
+    board_box.bind("<<ComboboxSelected>>", refresh_rotation)
+
+    v_flash = tk.BooleanVar(value=False)
+    tk.Checkbutton(root, text="ลงเฟิร์มแวร์ให้บอร์ด (ครั้งแรก หรือเปลี่ยนรุ่น)", variable=v_flash, font=F,
+                   command=lambda: refresh_ports()).grid(row=6, column=1, columnspan=2, sticky="w")
+    tk.Label(root, text="พอร์ตของบอร์ด:", font=F).grid(row=7, column=0, sticky="w", **pad)
+    port_var = tk.StringVar()
+    port_box = ttk.Combobox(root, textvariable=port_var, state="disabled", width=30, font=F)
+    port_box.grid(row=7, column=1, sticky="w", pady=4)
+
+    def refresh_ports():
+        names = [f"{dev}  ({sn})" if sn else dev for dev, sn in esp_ports()]
+        port_box.config(values=names, state="readonly" if v_flash.get() else "disabled")
+        if port_var.get() not in names:            # เลือกให้เองเฉพาะเมื่อมีบอร์ดเดียว
+            port_var.set(names[0] if len(names) == 1 else "")
+    port_btn = tk.Button(root, text="ค้นหา", font=F, command=refresh_ports)
+    port_btn.grid(row=7, column=2, padx=(4, 14))
+
     v_start = tk.BooleanVar(value=True)
     v_desk = tk.BooleanVar(value=True)
     v_launch = tk.BooleanVar(value=True)
     tk.Checkbutton(root, text="เปิดอัตโนมัติทุกครั้งที่เข้า Windows", variable=v_start, font=F).grid(
-        row=4, column=1, columnspan=2, sticky="w")
+        row=8, column=1, columnspan=2, sticky="w")
     tk.Checkbutton(root, text="สร้างไอคอนบนเดสก์ท็อป", variable=v_desk, font=F).grid(
-        row=5, column=1, columnspan=2, sticky="w")
+        row=9, column=1, columnspan=2, sticky="w")
     tk.Checkbutton(root, text="เปิด ClaudeBuddy หลังติดตั้งเสร็จ", variable=v_launch, font=F).grid(
-        row=6, column=1, columnspan=2, sticky="w")
+        row=10, column=1, columnspan=2, sticky="w")
 
     status = tk.Label(root, text="เสียบบอร์ด ClaudeBuddy ไว้ก่อนก็ได้ หรือเสียบทีหลังก็ได้", font=F, fg="#555")
-    status.grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
+    status.grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
 
     def log(msg):
         status.config(text=msg)
@@ -261,7 +411,19 @@ def gui_install(args):
 
     def do_install():
         city = next(c for c in CITIES if c[0] == city_var.get())
-        opts = {"dir": dir_var.get(), "city": city, "startup": v_start.get(), "desktop": v_desk.get(),
+        board = next(b for b in BOARDS if b[1] == board_var.get())
+        flash_port = port_var.get().split(" ")[0] if v_flash.get() else None
+        if v_flash.get():
+            if not flash_port:
+                messagebox.showwarning("ClaudeBuddy", "เสียบบอร์ด แล้วกด \"ค้นหา\" เพื่อเลือกพอร์ตก่อน")
+                return
+            if not messagebox.askyesno("ลงเฟิร์มแวร์",
+                                       f"จะเขียนทับโปรแกรมเดิมบนบอร์ดที่ {port_var.get()}\n"
+                                       f"ด้วยเฟิร์มแวร์ของ {board[1]}\n\nถูกต้องไหม?"):
+                return
+        opts = {"dir": dir_var.get(), "city": city, "board": board[0], "flash_port": flash_port,
+                "rotation": next(r[0] for r in ROTATIONS if r[1] == rot_var.get()),
+                "startup": v_start.get(), "desktop": v_desk.get(),
                 "startmenu": True, "register": True, "launch": v_launch.get()}
         btn.config(state="disabled")
         try:
@@ -278,6 +440,15 @@ def gui_install(args):
         root.destroy()
 
     existing = installed_dir()
+    if existing:                                   # ติดตั้งทับ: เลือกค่าเดิมไว้ให้
+        try:
+            with open(os.path.join(existing, "claudebuddy.json"), encoding="utf-8") as f:
+                old = json.load(f)
+            board_var.set(next((b[1] for b in BOARDS if b[0] == old.get("board")), board_var.get()))
+            rot_var.set(next((r[1] for r in ROTATIONS if r[0] == old.get("rotation")), rot_var.get()))
+            city_var.set(next((c[0] for c in CITIES if c[1] == old.get("city")), city_var.get()))
+        except (OSError, ValueError):
+            pass
 
     def do_uninstall():
         if not messagebox.askyesno("ถอนการติดตั้ง ClaudeBuddy",
@@ -291,7 +462,7 @@ def gui_install(args):
         root.destroy()
 
     bar = tk.Frame(root)
-    bar.grid(row=8, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 14))
+    bar.grid(row=12, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 14))
     btn = tk.Button(bar, text="ติดตั้ง" if not existing else "ติดตั้งทับ / อัปเดต",
                     font=("Tahoma", 10, "bold"), width=16, command=do_install)
     btn.pack(side="right")
@@ -301,6 +472,8 @@ def gui_install(args):
                   command=do_uninstall).pack(side="left")
         status.config(text=f"ติดตั้งไว้แล้วที่ {existing}")
 
+    refresh_ports()
+    refresh_rotation()
     if args.selftest_gui:
         root.after(1500, root.destroy)
     root.mainloop()
@@ -327,6 +500,10 @@ def main():
     ap.add_argument("--silent", action="store_true")
     ap.add_argument("--dir")
     ap.add_argument("--city", default="Bangkok")
+    ap.add_argument("--board", choices=[b[0] for b in BOARDS])
+    ap.add_argument("--rotation", type=int, choices=[0, 1, 2, 3])
+    ap.add_argument("--flash", action="store_true")
+    ap.add_argument("--port")
     for flag in ("startup", "desktop", "startmenu", "register", "launch"):
         ap.add_argument(f"--no-{flag}", action="store_true")
     ap.add_argument("--selftest-gui", action="store_true")
@@ -341,8 +518,11 @@ def main():
         return
 
     if args.silent:
+        if args.flash and not (args.board and args.port):
+            ap.error("--flash ต้องระบุ --board และ --port ด้วย")
         city = next((c for c in CITIES if c[1].lower() == args.city.lower()), CITIES[1])
-        install({"dir": args.dir or DEFAULT_DIR, "city": city,
+        install({"dir": args.dir or DEFAULT_DIR, "city": city, "board": args.board, "rotation": args.rotation,
+                 "flash_port": args.port if args.flash else None,
                  "startup": not args.no_startup, "desktop": not args.no_desktop,
                  "startmenu": not args.no_startmenu, "register": not args.no_register,
                  "launch": not args.no_launch})

@@ -9,14 +9,15 @@ screenshot.py - ถ่ายภาพหน้าจอจริงจากบ�
 """
 import argparse
 import os
+import re
 import time
 
 import serial
 from serial.tools import list_ports
 from PIL import Image, ImageDraw
 
-W = H = 240
-NBYTES = W * H * 2
+# บอร์ดบอกขนาดภาพมาเอง: "SHOT240" = จอกลม 240x240, "SHOT172x320" = จอเหลี่ยม
+SHOT_RE = re.compile(rb"SHOT(\d+)(?:x(\d+))?\n")
 
 # ---------- ข้อมูลตัวอย่าง ----------
 HIST = "H|Su,8200000|Mo,15400000|Tu,9800000|We,21300000|Th,17600000|Fr,26100000|Sa,12340000\n"
@@ -63,21 +64,25 @@ class Board:
         self.send(self.state, "SHOT\n")
         buf = b""
         t0 = time.time()
-        while b"SHOT240\n" not in buf:
+        while not SHOT_RE.search(buf):
             buf += self.ser.read(4096)
             if time.time() - t0 > 6:
                 raise TimeoutError("board did not answer SHOT (old firmware?)")
-            buf = buf[-64:] if b"SHOT240\n" not in buf else buf
-        data = buf.split(b"SHOT240\n", 1)[1]
-        while len(data) < NBYTES:
-            chunk = self.ser.read(NBYTES - len(data))
+            buf = buf[-64:] if not SHOT_RE.search(buf) else buf
+        m = SHOT_RE.search(buf)
+        w = int(m[1])
+        h = int(m[2] or w)
+        nbytes = w * h * 2
+        data = buf[m.end():]
+        while len(data) < nbytes:
+            chunk = self.ser.read(nbytes - len(data))
             if not chunk and time.time() - t0 > 10:
                 raise TimeoutError("incomplete frame")
             data += chunk
-        return to_image(data[:NBYTES])
+        return to_image(data[:nbytes], w, h)
 
 
-def to_image(raw):
+def to_image(raw, W, H):
     try:
         import numpy as np
         a = np.frombuffer(raw, dtype="<u2").reshape(H, W)
@@ -95,8 +100,18 @@ def to_image(raw):
     return img
 
 
-def round_display(img, scale=2):
-    """ทำให้ดูเหมือนจอกลมจริง: ตัดเป็นวงกลม + ขอบจอสีดำ"""
+def framed(img, scale=2):
+    """ทำให้ดูเหมือนจอจริง: จอกลมตัดเป็นวงกลม จอเหลี่ยมมุมโค้ง + ขอบจอสีดำ"""
+    W, H = img.size
+    if W != H:
+        big = img.resize((W * scale, H * scale), Image.NEAREST)
+        pad, r = 8 * scale, 16 * scale
+        out = Image.new("RGBA", (big.width + pad * 2, big.height + pad * 2), (0, 0, 0, 0))
+        ImageDraw.Draw(out).rounded_rectangle([0, 0, out.width - 1, out.height - 1], r + pad, fill=(20, 20, 22, 255))
+        mask = Image.new("L", big.size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, big.width - 1, big.height - 1], r, fill=255)
+        out.paste(big, (pad, pad), mask)
+        return out
     big = img.resize((W * scale, H * scale), Image.NEAREST)
     pad = 10 * scale
     size = W * scale + pad * 2
@@ -110,7 +125,7 @@ def round_display(img, scale=2):
 
 
 def save(img, path):
-    round_display(img).save(path)
+    framed(img).save(path)
     print("saved", path)
 
 
@@ -120,7 +135,7 @@ def gif(board, path, frames, scale=1):
     for _ in range(frames):
         im = board.shot()
         now = time.time()
-        imgs.append(round_display(im, scale).convert("RGBA"))
+        imgs.append(framed(im, scale).convert("RGBA"))
         times.append(int((now - t_prev) * 1000))
         t_prev = now
     times[0] = times[1] if len(times) > 1 else 100
